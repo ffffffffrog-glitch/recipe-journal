@@ -1,4 +1,4 @@
-const CACHE = 'recipe-app-v94';
+const CACHE = 'recipe-app-v106';
 
 const SHELL = [
   './',

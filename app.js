@@ -61,6 +61,53 @@ function renderSettings() {
   if (wsSeg) { const cur = weekStartDow(); wsSeg.querySelectorAll('button').forEach(b => b.classList.toggle('active', +b.dataset.ws === cur)); }
   const msT = document.getElementById('show-milestones-toggle');
   if (msT) msT.checked = getData('showMilestones', true) !== false;
+  const qT = document.getElementById('show-quests-toggle');
+  if (qT) qT.checked = getData('showQuests', true) !== false;
+  _renderAllergenTrackChips();
+  const gd = document.getElementById('goals-settings-desc');
+  if (gd) {
+    const g = getData('profile', {}).goals || {};
+    gd.textContent = g.calories > 0
+      ? `熱量 ${g.calories} kcal · 蛋白質 ${g.protein}g · 脂肪 ${g.fat}g · 碳水 ${g.carbs}g`
+      : '尚未設定，點此自動計算或手動輸入';
+  }
+}
+
+// 設定頁：渲染「我要追蹤的過敏原」下拉（內含 checkbox）
+function _renderAllergenTrackChips() {
+  const box = document.getElementById('allergen-track-chips');
+  if (!box || typeof ALLERGENS === 'undefined') return;
+  const tracked = _trackedAllergens();
+  box.innerHTML = `
+    <details class="allg-dropdown">
+      <summary class="allg-dd-summary">
+        <span class="allg-dd-text">${_allergenSummaryText()}</span>
+        <span class="allg-dd-caret">▾</span>
+      </summary>
+      <div class="allg-dd-list">
+        ${ALLERGENS.map(a => `
+          <label class="allg-dd-item">
+            <input type="checkbox" ${tracked.includes(a.key) ? 'checked' : ''} onchange="toggleTrackedAllergen('${a.key}')">
+            <span>${a.label}</span>
+          </label>`).join('')}
+      </div>
+    </details>`;
+}
+function _allergenSummaryText() {
+  const tracked = _trackedAllergens();
+  const sel = (typeof ALLERGENS !== 'undefined' ? ALLERGENS : []).filter(a => tracked.includes(a.key));
+  return sel.length ? sel.map(a => a.label).join('、') : '未選擇（不顯示任何過敏原）';
+}
+function toggleTrackedAllergen(key) {
+  const cur = _trackedAllergens();
+  const next = cur.includes(key) ? cur.filter(k => k !== key) : [...cur, key];
+  setData('trackedAllergens', next);
+  // 只更新摘要文字，保持下拉開啟
+  const el = document.querySelector('#allergen-track-chips .allg-dd-text');
+  if (el) el.textContent = _allergenSummaryText();
+  // 其他畫面若開著就刷新標籤
+  if (document.getElementById('food-list') && state.currentPage === 'fooddb') renderFoodDB();
+  if (state.currentPage === 'diary') renderDiary();
 }
 
 function toggleAskWeight(on) {
@@ -71,6 +118,18 @@ function toggleShowMilestones(on) {
   setData('showMilestones', !!on);
   showToast(on ? '已顯示階段目標' : '已隱藏階段目標');
   if (document.getElementById('profile-content')) renderProfile();
+}
+function toggleShowQuests(on) {
+  setData('showQuests', !!on);
+  _applyQuestsVisibility();
+  showToast(on ? '已顯示每日任務' : '已隱藏每日任務');
+  // 若正停在任務頁卻把它藏起來，退回個人主頁
+  if (!on && state.currentPage === 'quests') navigateTo('profile');
+}
+// 依設定顯示／隱藏底部「任務」分頁按鈕
+function _applyQuestsVisibility() {
+  const btn = document.getElementById('nav-quests');
+  if (btn) btn.style.display = getData('showQuests', true) === false ? 'none' : '';
 }
 function toggleShowWaist(on) {
   setData('showWaist', !!on);
@@ -531,6 +590,62 @@ function _foodUnits(food) {
   return units;
 }
 
+// ===================== 過敏原 (Allergens) helpers =====================
+// 預設追蹤的飲食因子（未設定過時套用）。台灣奶製品、大豆過敏/不耐比例偏高，連同常見觸發類一起預設勾。
+const DEFAULT_TRACKED_ALLERGENS = ['sugar', 'bloating', 'spicy', 'fried', 'dairy', 'soy'];
+function _trackedAllergens() {
+  const t = getData('trackedAllergens', null);
+  return Array.isArray(t) ? t : DEFAULT_TRACKED_ALLERGENS.slice();
+}
+function _allergenMeta(key) {
+  return (typeof ALLERGENS !== 'undefined' ? ALLERGENS : []).find(a => a.key === key) || null;
+}
+// 依名稱自動偵測過敏原（回傳去重後的 key 陣列）
+function _detectAllergens(name) {
+  const s = (name || '').toLowerCase();
+  if (!s) return [];
+  const out = [];
+  const map = (typeof ALLERGEN_KEYWORDS !== 'undefined') ? ALLERGEN_KEYWORDS : {};
+  for (const key in map) {
+    if (map[key].some(kw => s.includes(String(kw).toLowerCase()))) out.push(key);
+  }
+  return out;
+}
+// 食物「實際」的過敏原：有手動設定（含刻意留空的空陣列）就以其為準，否則用名稱自動偵測
+function _foodAllergens(food) {
+  if (!food) return [];
+  if (Array.isArray(food.allergens)) return food.allergens;
+  return _detectAllergens(food.name);
+}
+// 顯示用：只保留使用者有追蹤的過敏原（沒追蹤任何項目時完全不顯示，避免滿版）
+function _foodAllergenTags(food) {
+  const tracked = _trackedAllergens();
+  if (!tracked.length) return [];
+  return _foodAllergens(food).filter(k => tracked.includes(k));
+}
+// 一筆飲食記錄的過敏原（用於查詢）：依來源解析到食物／食譜，退而用名稱偵測
+function _entryAllergens(entry) {
+  if (!entry) return [];
+  if (Array.isArray(entry.allergens)) return entry.allergens;
+  if (entry.source === 'fooddb') {
+    const f = getData('foodDB', []).find(x => x.name === entry.name);
+    if (f) return _foodAllergens(f);
+  }
+  if (entry.source === 'recipe') {
+    const rc = getData('recipes', []).find(r => r.id === entry.recipeId || r.name === entry.name);
+    if (rc && Array.isArray(rc.ingredients)) {
+      const db = getData('foodDB', []);
+      const set = new Set(_detectAllergens(rc.name));
+      rc.ingredients.forEach(ing => {
+        const f = ing.foodId ? db.find(x => x.id === ing.foodId) : null;
+        (f ? _foodAllergens(f) : _detectAllergens(ing.name || '')).forEach(k => set.add(k));
+      });
+      return [...set];
+    }
+  }
+  return _detectAllergens(entry.name);
+}
+
 function getDailyTotals(ds) {
   const diary = getData('diary', {});
   const entries = diary[ds] || [];
@@ -879,7 +994,7 @@ function onPageEnter(pageId) {
   if (pageId === 'habit-detail') renderHabitDetail();
   if (pageId === 'profile')       renderProfile();
   if (pageId === 'achievements')  renderAchievements();
-  if (pageId === 'inbody')        renderInbody();
+  if (pageId === 'inbody')        { _healthTab = 'comp'; renderInbody(); }
   if (pageId === 'settings')      { renderThemePicker(); renderSettings(); }
   if (window.innerWidth >= 1024) updateSidebarPlayer();
   updateDesktopRightPanel(pageId);
@@ -1928,10 +2043,46 @@ function filterFoodByCategory(cat, btn) {
   renderFoodDB();
 }
 
+// ── 食物表單的過敏原選取狀態 ──
+let _foodFormAllergens = new Set();   // 目前勾選的追蹤過敏原
+let _foodFormAllergensKept = [];      // 保留：此食物已存但使用者沒追蹤的過敏原（存檔時不遺失）
+
+function _renderFoodFormAllergenChips() {
+  const box = document.getElementById('food-allergen-chips');
+  const sect = document.getElementById('food-allergen-section');
+  if (!box) return;
+  const tracked = _trackedAllergens();
+  if (!tracked.length) {
+    box.innerHTML = `<div class="allg-empty-hint">尚未設定追蹤的飲食因子，可到<b>設定 → 飲食因子追蹤</b>勾選你在意的項目。</div>`;
+    return;
+  }
+  box.innerHTML = (typeof ALLERGENS !== 'undefined' ? ALLERGENS : [])
+    .filter(a => tracked.includes(a.key))
+    .map(a => {
+      const on = _foodFormAllergens.has(a.key);
+      return `<button type="button" class="allg-chip${on ? ' on' : ''}" onclick="_toggleFoodFormAllergen('${a.key}')">${a.label}</button>`;
+    }).join('');
+}
+function _toggleFoodFormAllergen(key) {
+  if (_foodFormAllergens.has(key)) _foodFormAllergens.delete(key); else _foodFormAllergens.add(key);
+  _renderFoodFormAllergenChips();
+}
+// 依目前名稱自動把「偵測到且有追蹤」的過敏原加入勾選（只加不減，使用者仍可手動取消）
+function _autoDetectFoodFormAllergens() {
+  const tracked = _trackedAllergens();
+  if (!tracked.length) return;
+  const name = document.getElementById('food-name')?.value || '';
+  _detectAllergens(name).forEach(k => { if (tracked.includes(k)) _foodFormAllergens.add(k); });
+  _renderFoodFormAllergenChips();
+}
+
 function openAddFoodForm() {
   document.getElementById('food-form-title').textContent = '新增食材';
   document.getElementById('food-id').value = '';
   document.getElementById('food-name').value = '';
+  _foodFormAllergens = new Set();
+  _foodFormAllergensKept = [];
+  _renderFoodFormAllergenChips();
   document.getElementById('food-state').value = '生食';
   document.getElementById('food-category').value = '蔬菜';
   ['food-calories','food-protein','food-fat','food-carbs','food-fiber'].forEach(id => document.getElementById(id).value = '');
@@ -1962,6 +2113,12 @@ function openEditFoodForm(foodId) {
   document.getElementById('food-sv-carbs').value      = sv.carbs    ?? '';
   document.getElementById('food-sv-fiber').value      = sv.fiber    ?? '';
   document.getElementById('food-note').value          = food.note   || '';
+  const tracked = _trackedAllergens();
+  const all = _foodAllergens(food);
+  _foodFormAllergens = new Set(all.filter(k => tracked.includes(k)));
+  // 只在「食物有明確存過 allergens」時保留非追蹤項；自動偵測的不固化
+  _foodFormAllergensKept = Array.isArray(food.allergens) ? food.allergens.filter(k => !tracked.includes(k)) : [];
+  _renderFoodFormAllergenChips();
   openBottomSheet('sheet-food');
 }
 
@@ -1996,6 +2153,15 @@ function saveFoodForm() {
   food.updatedAt = Date.now();
   const db = getData('foodDB', []);
   const idx = db.findIndex(f => f.id === id);
+  const prev = idx >= 0 ? db[idx] : null;
+  // 過敏原：有追蹤項目時依表單勾選（含保留的非追蹤項）寫入；
+  // 未追蹤任何項目時不固化（保留舊值或留白，讓日後偵測仍可運作）。
+  const tracked = _trackedAllergens();
+  if (tracked.length) {
+    food.allergens = [...new Set([...(_foodFormAllergens || []), ...(_foodFormAllergensKept || [])])];
+  } else if (prev && Array.isArray(prev.allergens)) {
+    food.allergens = prev.allergens;
+  }
   if (idx >= 0) db[idx] = food; else db.push(food);
   setData('foodDB', db);
   closeBottomSheet('sheet-food');
@@ -2413,6 +2579,8 @@ function openAddDiaryEntrySheet(presetMeal) {
   switchDiaryTab('manual');
   ['dm-name','dm-amount','dm-calories','dm-protein','dm-fat','dm-carbs','dm-fiber']
     .forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+  _diaryManualAllergens = new Set();
+  _renderManualAllergenChips();
   const tl = document.getElementById('dm-tolib-btn'); if (tl) tl.style.display = 'none';   // 新增時不顯示「加入食物庫」
   renderFrequentFoods();
   openBottomSheet('sheet-diary-add');
@@ -2475,7 +2643,38 @@ function switchDiaryTab(tabName) {
 
 function openManualDiaryEntry() {
   switchDiaryTab('manual');
+  _diaryManualAllergens = new Set();
+  _renderManualAllergenChips();
   openBottomSheet('sheet-diary-add');
+}
+
+// ── 手動飲食記錄的過敏原選取 ──
+let _diaryManualAllergens = new Set();
+function _renderManualAllergenChips() {
+  const box = document.getElementById('dm-allergen-chips');
+  if (!box) return;
+  const tracked = _trackedAllergens();
+  if (!tracked.length) {
+    box.innerHTML = `<div class="allg-empty-hint">尚未設定追蹤的飲食因子，可到設定開啟。</div>`;
+    return;
+  }
+  box.innerHTML = (typeof ALLERGENS !== 'undefined' ? ALLERGENS : [])
+    .filter(a => tracked.includes(a.key))
+    .map(a => {
+      const on = _diaryManualAllergens.has(a.key);
+      return `<button type="button" class="allg-chip${on ? ' on' : ''}" onclick="_toggleManualAllergen('${a.key}')">${a.label}</button>`;
+    }).join('');
+}
+function _toggleManualAllergen(key) {
+  if (_diaryManualAllergens.has(key)) _diaryManualAllergens.delete(key); else _diaryManualAllergens.add(key);
+  _renderManualAllergenChips();
+}
+function _autoDetectManualAllergens() {
+  const tracked = _trackedAllergens();
+  if (!tracked.length) return;
+  const name = document.getElementById('dm-name')?.value || '';
+  _detectAllergens(name).forEach(k => { if (tracked.includes(k)) _diaryManualAllergens.add(k); });
+  _renderManualAllergenChips();
 }
 
 function saveManualDiaryEntry() {
@@ -2488,13 +2687,15 @@ function saveManualDiaryEntry() {
     carbs:    parseFloat(document.getElementById('dm-carbs').value)    || 0,
     fiber:    parseFloat(document.getElementById('dm-fiber').value)    || 0,
   };
+  const tracked = _trackedAllergens();
+  const allergenPatch = tracked.length ? { allergens: [..._diaryManualAllergens] } : {};
   if (state.editingDiaryEntry) {
     const { date, id } = state.editingDiaryEntry;
     const diary = getData('diary', {});
     const entries = diary[date] || [];
     const idx = entries.findIndex(e => e.id === id);
     if (idx !== -1) {
-      entries[idx] = { ...entries[idx], name, meal: getAddMeal(), amount: document.getElementById('dm-amount').value.trim(), nutrition };
+      entries[idx] = { ...entries[idx], name, meal: getAddMeal(), amount: document.getElementById('dm-amount').value.trim(), nutrition, ...allergenPatch };
       diary[date] = entries;
       setData('diary', diary);
     }
@@ -2511,6 +2712,7 @@ function saveManualDiaryEntry() {
     amount: document.getElementById('dm-amount').value.trim(),
     source: 'manual',
     nutrition,
+    ...allergenPatch,
   };
   addDiaryEntry(entry);
   closeBottomSheet('sheet-diary-add');
@@ -2566,6 +2768,9 @@ function editDiaryEntry(ds, entryId) {
   document.getElementById('dm-fat').value      = entry.nutrition?.fat      ?? '';
   document.getElementById('dm-carbs').value    = entry.nutrition?.carbs    ?? '';
   document.getElementById('dm-fiber').value    = entry.nutrition?.fiber    ?? '';
+  const _tk = _trackedAllergens();
+  _diaryManualAllergens = new Set((_entryAllergens(entry) || []).filter(k => _tk.includes(k)));
+  _renderManualAllergenChips();
   const btn = document.querySelector('#add-panel-manual button.btn-primary');
   if (btn) btn.textContent = '更新記錄';
   const tl = document.getElementById('dm-tolib-btn'); if (tl) tl.style.display = 'flex';   // 手動輸入才顯示「加入食物庫」
@@ -2588,6 +2793,7 @@ function addManualToFoodLib() {
   const fsheet = document.getElementById('sheet-food');
   if (fsheet) fsheet.style.zIndex = '500';  // 蓋在「編輯飲食記錄」彈窗(300)上方，讓使用者直接看到
   document.getElementById('food-name').value = name;
+  _autoDetectFoodFormAllergens();            // 依帶入的名稱自動勾選過敏原
   const gramMatch = amount.match(/([\d.]+)\s*(g|克|公克|ｇ|G)/i);
   if (gramMatch && parseFloat(gramMatch[1]) > 0) {
     // 以 g 撰寫 → 換算每 100g
@@ -2995,8 +3201,7 @@ function _buildDashboard() {
 
     <div class="dash-links">
       <button class="dash-link-btn" onclick="openProfileEdit()">${icon('user', 15)} 個人資料</button>
-      <button class="dash-link-btn" onclick="openGoalsWizard()">${icon('calculator', 15)} 飲食目標</button>
-      <button class="dash-link-btn" onclick="openQASheet()">${icon('book-open', 15)} 知識庫</button>
+      <button class="dash-link-btn" onclick="navigateTo('inbody')">${icon('activity', 15)} 健康</button>
     </div>
 
     <div class="dash-bento">
@@ -3451,30 +3656,6 @@ function renderProfile() {
       </div>
     </div>`;
 
-  // --- Goals section ---
-  const hasGoals = goals.calories > 0;
-  const goalsSection = `
-    <div class="goals-section">
-      <div class="section-heading-row">
-        <div class="section-heading">每日飲食目標</div>
-        <button class="edit-link-btn" onclick="openGoalsWizard()">${icon('calculator', 13)} 計算</button>
-      </div>
-      ${hasGoals ? `
-      <div class="goals-inline-display">
-        <div class="goals-inline-row">
-          <span class="gc-label">熱量</span><span class="gc-val">${goals.calories} kcal</span>
-          <span class="gc-label" style="margin-left:12px">蛋白質</span><span class="gc-val">${goals.protein} g</span>
-        </div>
-        <div style="font-size:.75rem;color:var(--text-3);margin-top:6px">
-          脂肪 ${goals.fat}g · 碳水 ${goals.carbs}g · 纖維 ${goals.fiber}g
-        </div>
-      </div>` : `
-      <div style="text-align:center;padding:12px 0">
-        <div style="color:var(--text-3);font-size:.85rem;margin-bottom:12px">尚未設定飲食目標</div>
-        <button class="btn-primary" onclick="openGoalsWizard()">${icon('calculator', 14)} 自動計算目標</button>
-      </div>`}
-    </div>`;
-
   // --- Trend section ---
   const allInbody = getData('inbody', []);
   const hasTrend = allInbody.length >= 2;
@@ -3496,7 +3677,6 @@ function renderProfile() {
   document.getElementById('profile-content').innerHTML = `
     ${headerCard}
     ${statsCard}
-    ${goalsSection}
     <div class="progress-section">
       <div class="section-heading">今日達標進度</div>
       ${renderProgressBar('熱量', tot.calories, goals.calories, 'kcal', 'calorie')}
@@ -3512,7 +3692,6 @@ function renderProfile() {
       <span class="alc-count">${allInbody.length} 筆</span>
     </div>
     ${trendSection}
-    <button class="knowledge-entry-btn" onclick="openQASheet()">${icon('book-open', 14)} 科學飲食知識庫</button>
   `;
 
   if (hasTrend) {
@@ -3921,19 +4100,279 @@ function cancelAvatarCrop() {
   _cropImg = null;
 }
 
-function openQASheet() {
-  document.getElementById('qa-sheet-content').innerHTML = `
-    <div style="font-size:.75rem;color:var(--text-3);margin-bottom:14px">來源：翻滾吧傑克 × NASM 認證教練（科學實證）</div>
-    ${QA_DATA.map((item, i) => `
-      <div class="qa-item">
-        <button class="qa-question" onclick="toggleQA(${i})">
-          <span>${item.q}</span>
-          <span class="qa-chevron" id="qa-ch-${i}">›</span>
-        </button>
-        <div class="qa-answer" id="qa-ans-${i}" style="display:none">${item.a}</div>
-      </div>`).join('')}
-  `;
-  openBottomSheet('sheet-qa-knowledge');
+// ===================== 健康頁分段：體組成 / 身體狀態 / 飲食因子 =====================
+let _healthTab = 'comp';
+// 身體狀態預設選項（可多選，另可加備註）
+const BODY_STATES = ['感冒', '發燒', '過敏', '發炎', '腸胃不適', '頭痛', '疲勞', '失眠', '經痛', '鼻塞/流鼻水', '咳嗽', '喉嚨痛'];
+let _bodyStateDraft = new Set();
+
+function setHealthTab(k) {
+  _healthTab = k;
+  document.querySelectorAll('.health-seg .hl-tab').forEach(btn => btn.classList.toggle('active', btn.dataset.htab === k));
+  _renderHealthSeg();
+}
+function _healthSegBar() {
+  const b = (k, l) => `<button class="hl-tab${_healthTab === k ? ' active' : ''}" data-htab="${k}" onclick="setHealthTab('${k}')">${l}</button>`;
+  return `<div class="hl-tabs health-seg">${b('comp', '體組成')}${b('state', '身體狀態')}${b('factor', '飲食因子')}</div>`;
+}
+function _renderHealthSeg() {
+  const body = document.getElementById('health-seg-body');
+  if (!body) return;
+  if (_healthTab === 'state') _renderHealthStateSeg(body);
+  else if (_healthTab === 'factor') _renderHealthFactorSeg(body);
+  else _renderHealthCompSeg(body);
+}
+
+// ── 身體狀態分段：頁面顯示歷史，＋鈕開輸入（與運動/日誌一致）──
+function _renderHealthStateSeg(body) {
+  const log = getData('bodyStateLog', []).slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const list = log.length ? log.map(e => `
+    <div class="bs-item">
+      <div class="bs-item-main">
+        <div class="bs-item-date">${formatDisplayDate(e.date)}</div>
+        <div class="bs-item-states">${(e.states || []).map(s => `<span class="bs-tag">${s}</span>`).join('')}${e.note ? `<span class="bs-note">${e.note}</span>` : ''}</div>
+      </div>
+      <button class="icon-btn delete" onclick="deleteBodyState('${e.id}')" title="刪除">${icon('trash-2', 15)}</button>
+    </div>`).join('') : `<div class="hl-empty">尚無身體狀態記錄<br>點下方按鈕記錄今天的身體狀況</div>`;
+  body.innerHTML = `
+    <button class="inbody-add-btn" onclick="openBodyStateAdd()">＋ 記錄身體狀態</button>
+    <div class="bs-list" style="margin-top:14px">${list}</div>`;
+}
+function openBodyStateAdd() {
+  _bodyStateDraft = new Set();
+  _renderBodyStateAddSheet();
+  openBottomSheet('sheet-bodystate');
+}
+function _renderBodyStateAddSheet() {
+  const box = document.getElementById('bs-add-body');
+  if (!box) return;
+  const chips = BODY_STATES.map(s => `<button type="button" class="allg-chip${_bodyStateDraft.has(s) ? ' on' : ''}" onclick="_toggleBodyStateDraft('${s}')">${s}</button>`).join('');
+  box.innerHTML = `
+    <div class="form-section" style="margin-bottom:10px"><label class="form-label">日期</label><input type="date" id="bs-date" class="form-input" value="${todayStr()}"></div>
+    <div class="bs-add-label">狀態（可多選）</div>
+    <div class="allg-track-chips" style="margin-bottom:10px">${chips}</div>
+    <input type="text" id="bs-note" class="form-input" placeholder="備註（選填，例如：吃海鮮後發作）" style="margin-bottom:12px">
+    <button type="button" class="btn-primary full-width" onclick="saveBodyState()">儲存記錄</button>`;
+}
+function _toggleBodyStateDraft(s) {
+  if (_bodyStateDraft.has(s)) _bodyStateDraft.delete(s); else _bodyStateDraft.add(s);
+  _renderBodyStateAddSheet();
+}
+function saveBodyState() {
+  const states = [..._bodyStateDraft];
+  const note = (document.getElementById('bs-note')?.value || '').trim();
+  const date = document.getElementById('bs-date')?.value || todayStr();
+  if (!states.length && !note) { showToast('請至少選一個狀態或填寫備註'); return; }
+  const log = getData('bodyStateLog', []);
+  const now = Date.now();
+  log.push({ id: generateId('bs'), date, states, note, createdAt: now, updatedAt: now });
+  setData('bodyStateLog', log);
+  _bodyStateDraft = new Set();
+  closeBottomSheet('sheet-bodystate');
+  _renderHealthSeg();
+  showToast('已新增身體狀態記錄 ✦');
+}
+function deleteBodyState(id) {
+  showConfirm('確定刪除這筆身體狀態記錄嗎？', () => {
+    setData('bodyStateLog', getData('bodyStateLog', []).filter(x => x.id !== id));
+    _recordDeletion('bodyStateLog', id);
+    _renderHealthSeg();
+    showToast('已刪除');
+  });
+}
+
+// ── 飲食因子分段：接觸頻率圖（疊身體狀態）+ 關聯分析 + 各因子記錄 ──
+function _renderHealthFactorSeg(body) {
+  const tracked = _trackedAllergens();
+  if (!tracked.length) {
+    body.innerHTML = `<div class="hl-empty">尚未設定追蹤的飲食因子。<br>可到<b>設定 → 飲食因子追蹤</b>勾選你在意的項目（含過敏原與脹氣/辛辣等），之後這裡會顯示你吃了什麼、以及和身體狀況的關聯。</div>`;
+    return;
+  }
+  const diary = getData('diary', {});
+  const hits = {}; tracked.forEach(k => hits[k] = []);
+  Object.keys(diary).forEach(date => {
+    (diary[date] || []).forEach(entry => {
+      _entryAllergens(entry).filter(k => tracked.includes(k)).forEach(k => hits[k].push({ date, name: entry.name }));
+    });
+  });
+  const anyData = tracked.some(k => hits[k].length);
+  const chartBlock = anyData ? `
+    <div class="aq-chart-wrap">
+      <div class="aq-chart-head">
+        <div class="aq-chart-title">接觸頻率</div>
+        <div class="trend-toggle">
+          <button class="trend-toggle-btn${_freqRangeDays === 14 ? ' active' : ''}" onclick="_setFreqRange(14)">近2週</button>
+          <button class="trend-toggle-btn${_freqRangeDays === 28 ? ' active' : ''}" onclick="_setFreqRange(28)">近4週</button>
+        </div>
+      </div>
+      <canvas id="allg-freq-chart" class="aq-chart"></canvas>
+      <div id="allg-freq-legend" class="aq-legend"></div>
+    </div>` : '';
+  const assoc = _factorAssociationHtml(tracked, diary);
+  const groups = tracked.map(k => {
+    const m = _allergenMeta(k); if (!m) return '';
+    const arr = hits[k].slice().sort((a, b) => b.date.localeCompare(a.date));
+    const last = arr.length ? formatDisplayDate(arr[0].date) : '—';
+    const rows = arr.length ? arr.slice(0, 60).map(h =>
+      `<div class="aq-row"><span class="aq-date">${formatDisplayDate(h.date)}</span><span class="aq-food">${h.name}</span></div>`
+    ).join('') : `<div class="hl-empty" style="padding:10px 0">尚無攝取記錄</div>`;
+    return `<details class="aq-group" open>
+      <summary class="aq-sum">
+        <span class="aq-sum-name">${m.label}</span>
+        <span class="aq-sum-meta">${arr.length} 次${arr.length ? ` · 最近 ${last}` : ''}</span>
+      </summary>
+      <div class="aq-rows">${rows}</div>
+    </details>`;
+  }).join('');
+  body.innerHTML = chartBlock + assoc + `<div class="aq-rec-title">各因子攝取記錄</div>` + groups;
+  if (anyData) _drawAllergenFreqChart();
+}
+
+// 關聯分析：每個身體狀態 → 發作當天 + 前一天最常一起出現的飲食因子
+function _factorAssociationHtml(tracked, diary) {
+  const log = getData('bodyStateLog', []);
+  if (!log.length) return `<div class="assoc-wrap"><div class="assoc-empty">記錄身體狀態後，這裡會分析發作當天與前一天常吃到的飲食因子，幫你找可能的觸發來源。</div></div>`;
+  const factorsOnDate = ds => {
+    const set = new Set();
+    (diary[ds] || []).forEach(e => _entryAllergens(e).filter(k => tracked.includes(k)).forEach(k => set.add(k)));
+    return set;
+  };
+  const prevDate = ds => { const d = new Date(ds + 'T00:00:00'); d.setDate(d.getDate() - 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  const symStats = {};
+  log.forEach(e => (e.states || []).forEach(st => {
+    const s = symStats[st] || (symStats[st] = { count: 0, factors: {} });
+    s.count++;
+    new Set([...factorsOnDate(e.date), ...factorsOnDate(prevDate(e.date))]).forEach(k => s.factors[k] = (s.factors[k] || 0) + 1);
+  }));
+  const blocks = Object.keys(symStats).map(st => {
+    const s = symStats[st];
+    const ranked = Object.keys(s.factors).map(k => ({ k, n: s.factors[k], pct: Math.round(s.factors[k] / s.count * 100) }))
+      .sort((a, b) => b.n - a.n).slice(0, 4);
+    if (!ranked.length) return '';
+    const items = ranked.map(r => {
+      const m = _allergenMeta(r.k);
+      return `<div class="assoc-row"><span class="assoc-factor">${m ? m.label : r.k}</span><div class="assoc-bar"><div class="assoc-bar-fill" style="width:${r.pct}%;background:${_factorColor(r.k)}"></div></div><span class="assoc-pct">${r.pct}% <span class="assoc-n">(${r.n}/${s.count})</span></span></div>`;
+    }).join('');
+    return `<div class="assoc-card"><div class="assoc-sym">${st}<span class="assoc-sym-n">共 ${s.count} 次</span></div>${items}</div>`;
+  }).filter(Boolean).join('');
+  if (!blocks) return '';
+  return `<div class="assoc-wrap">
+    <div class="aq-chart-title">可能關聯（發作當天 + 前一天最常吃到）</div>
+    ${blocks}
+    <div class="assoc-note">※ 這是「關聯」不是「因果」，記錄越多越準，僅供參考。</div>
+  </div>`;
+}
+
+// 飲食因子接觸頻率折線圖：近 2 或 4 週（每天一格）、每個追蹤因子一條線，並疊上身體狀態標記
+const ALLERGEN_LINE_COLORS = ['#4D6A55', '#D98866', '#4A7FA5', '#A85478', '#6B4E8A', '#C9A227', '#3D7A73', '#C44060', '#2D6B44', '#8A6D3B', '#5B7DB1', '#B5651D', '#777'];
+const BODYSTATE_MARK_COLOR = '#C0392B';
+let _freqChartMarks = [];   // 身體狀態標記點擊熱區 {x, states[]}
+let _freqRangeDays = 28;    // 接觸頻率圖範圍（天）：14 或 28
+function _setFreqRange(d) { _freqRangeDays = d; _renderHealthSeg(); }
+// 每個飲食因子固定一個顏色，讓折線圖與關聯分析用色一致（常追蹤的優先給好認的顏色）
+const FACTOR_COLORS = {
+  sugar: '#4D6A55', bloating: '#D98866', spicy: '#C44060', fried: '#4A7FA5', dairy: '#6B4E8A', soy: '#2D6B44',
+  egg: '#C9A227', gluten: '#8A6D3B', fish: '#3D7A73', shellfish: '#B5651D', caffeine: '#5B4636', lactose: '#A0BDA8',
+  alcohol: '#7B3F61', mollusc: '#5B7DB1', peanut: '#C08552', treenut: '#9C6B3F', sesame: '#8899A6', mango: '#E0A93B', sulfite: '#88A07A',
+};
+function _factorColor(key) {
+  if (FACTOR_COLORS[key]) return FACTOR_COLORS[key];
+  const i = (typeof ALLERGENS !== 'undefined') ? ALLERGENS.findIndex(a => a.key === key) : -1;
+  return ALLERGEN_LINE_COLORS[(i < 0 ? 0 : i) % ALLERGEN_LINE_COLORS.length];
+}
+function _drawAllergenFreqChart() {
+  const canvas = document.getElementById('allg-freq-chart');
+  const legendEl = document.getElementById('allg-freq-legend');
+  if (!canvas) return;
+  const tracked = _trackedAllergens();
+  const DAYS = _freqRangeDays === 14 ? 14 : 28;
+  const fmtDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const today = new Date(todayStr() + 'T00:00:00');
+  const dayKeys = [];
+  for (let i = DAYS - 1; i >= 0; i--) { const d = new Date(today); d.setDate(d.getDate() - i); dayKeys.push(fmtDay(d)); }
+  const idxOfDate = ds => dayKeys.indexOf(ds);
+  const series = {}; tracked.forEach(k => series[k] = new Array(DAYS).fill(0));
+  const diary = getData('diary', {});
+  dayKeys.forEach((ds, i) => {
+    (diary[ds] || []).forEach(entry => {
+      _entryAllergens(entry).filter(k => tracked.includes(k)).forEach(k => { if (series[k]) series[k][i]++; });
+    });
+  });
+  // 身體狀態：每天是否有記錄 + 當天狀態清單（供點擊顯示）
+  const bsDay = new Array(DAYS).fill(0);
+  const bsDayStates = Array.from({ length: DAYS }, () => new Set());
+  getData('bodyStateLog', []).forEach(e => {
+    const i = idxOfDate(e.date || ''); if (i < 0) return;
+    const sts = e.states || [];
+    bsDay[i] += (sts.length || 1);
+    sts.forEach(s => bsDayStates[i].add(s));
+    if (!sts.length && e.note) bsDayStates[i].add('(備註)');
+  });
+  const hasBS = bsDay.some(v => v > 0);
+
+  const active = tracked.filter(k => series[k].some(v => v > 0));
+  const colorOf = {}; active.forEach(k => colorOf[k] = _factorColor(k));
+
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth || 300, cssH = 150;
+  canvas.width = cssW * dpr; canvas.height = cssH * dpr;
+  const ctx = canvas.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+  const padL = 24, padR = 10, padT = 18, padB = 22;
+  const plotW = cssW - padL - padR, plotH = cssH - padT - padB;
+  let maxV = 0; active.forEach(k => series[k].forEach(v => { if (v > maxV) maxV = v; }));
+  maxV = Math.max(maxV, 2);
+  const x = i => padL + (DAYS === 1 ? plotW / 2 : (plotW * i) / (DAYS - 1));
+  const y = v => padT + plotH - (plotH * v) / maxV;
+  // 身體狀態：發作日畫淡色直線 + 頂部三角標記（可點擊）
+  _freqChartMarks = [];
+  if (hasBS) {
+    bsDay.forEach((c, i) => {
+      if (!c) return;
+      const px = x(i);
+      ctx.strokeStyle = 'rgba(192,57,43,.18)'; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(px, padT); ctx.lineTo(px, padT + plotH); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = BODYSTATE_MARK_COLOR;
+      ctx.beginPath(); ctx.moveTo(px, padT - 1); ctx.lineTo(px - 4, padT - 8); ctx.lineTo(px + 4, padT - 8); ctx.closePath(); ctx.fill();
+      _freqChartMarks.push({ x: px, states: [...bsDayStates[i]] });
+    });
+  }
+  // grid + y labels
+  ctx.strokeStyle = '#E2E0D9'; ctx.lineWidth = 1; ctx.fillStyle = '#AEADA8';
+  ctx.font = '10px -apple-system,sans-serif'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  [0, maxV].forEach(v => { const yy = y(v); ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(cssW - padR, yy); ctx.stroke(); ctx.fillText(String(v), padL - 5, yy); });
+  // x labels（起點、約1/3、2/3、今天）
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  [...new Set([0, Math.floor((DAYS - 1) / 3), Math.floor((DAYS - 1) * 2 / 3), DAYS - 1])].forEach(i => {
+    const d = new Date(dayKeys[i] + 'T00:00:00'); ctx.fillText(`${d.getMonth() + 1}/${d.getDate()}`, x(i), cssH - padB + 5);
+  });
+  // lines — 只在 ≥1 的點之間連線，0 處斷開（沒吃就不畫）
+  active.forEach(k => {
+    ctx.strokeStyle = colorOf[k]; ctx.fillStyle = colorOf[k]; ctx.lineWidth = 2;
+    let prev = null;
+    series[k].forEach((v, i) => {
+      if (v >= 1) {
+        const px = x(i), py = y(v);
+        if (prev) { ctx.beginPath(); ctx.moveTo(prev.x, prev.y); ctx.lineTo(px, py); ctx.stroke(); }
+        prev = { x: px, y: py };
+      } else { prev = null; }
+    });
+    series[k].forEach((v, i) => { if (v >= 1) { ctx.beginPath(); ctx.arc(x(i), y(v), 2.6, 0, Math.PI * 2); ctx.fill(); } });
+  });
+  // 點擊紅三角 → 顯示當天身體狀態
+  canvas.onclick = ev => {
+    const rect = canvas.getBoundingClientRect();
+    const cx = ev.clientX - rect.left;
+    let best = null, bd = 1e9;
+    _freqChartMarks.forEach(m => { const d = Math.abs(m.x - cx); if (d < bd) { bd = d; best = m; } });
+    if (best && bd <= 16 && best.states.length) showToast('身體狀態：' + best.states.join('、'));
+  };
+  if (legendEl) {
+    legendEl.innerHTML = active.map(k => {
+      const m = _allergenMeta(k);
+      return `<span class="aq-leg-item"><span class="aq-leg-dot" style="background:${colorOf[k]}"></span>${m ? m.label : k}</span>`;
+    }).join('') + (hasBS ? `<span class="aq-leg-item"><span class="aq-leg-tri" style="color:${BODYSTATE_MARK_COLOR}">▲</span>身體狀態</span>` : '');
+  }
 }
 
 function calcTDEE(body, lastInbody) {
@@ -4527,124 +4966,6 @@ function updateWizardFeedback() {
     setFb('wz-fb-carbs', 'warn', `三大營養素合計 ${macroCals} kcal，偏低 ${Math.abs(gap)} kcal，可調高碳水補足`);
   else
     setFb('wz-fb-carbs', '', '');
-}
-
-// ===== Q&A KNOWLEDGE BASE =====
-const QA_DATA = [
-  { q:'每天應該攝取多少熱量？',
-    a:`先用 <strong>Mifflin-St Jeor 公式</strong>計算 BMR，再乘活動係數得 TDEE：<br>
-• <strong>減脂：</strong>TDEE − 300~500 kcal，每週約減 0.5~1 kg<br>
-• <strong>增肌：</strong>TDEE + 200~300 kcal<br>
-• <strong>增肌減脂：</strong>TDEE − 200 kcal（維持接近維持量）<br>
-⚠️ <strong>重要：</strong>每週減超過體重 1%，掉肌肉風險大增。長期極低熱量會觸發<em>代謝適應</em>（TDEE 自動下調）。建議偶爾加入「飲食休息日」重置代謝。快速估算：<strong>TDEE × 0.8</strong> = 減脂熱量目標。` },
-  { q:'蛋白質每天要吃多少？',
-    a:`根據科學研究（EP011、EP027）：<br>
-• <strong>減脂期：</strong>2.0~2.2 g/kg 體重（保留肌肉效果最佳）<br>
-• <strong>增肌期：</strong>1.6~2.0 g/kg<br>
-• <strong>增肌減脂：</strong>1.8~2.0 g/kg<br>
-<strong>蛋白質上限：</strong>超過 2.2 g/kg 不會進一步加速減脂，但也不有害。<br>
-<strong>分配建議：</strong>分散 3~4 餐，每餐達到 <strong>0.4~0.5 g/kg 體重</strong>，最大化肌肉蛋白合成（MPS）。例：65 kg 的人每餐吃約 26~33 g 蛋白質。` },
-  { q:'如何計算三大營養素？',
-    a:`按順序計算（先蛋白質，再脂肪下限，最後碳水補足）：<br>
-<strong>① 蛋白質：</strong>體重 × 2.0 g × 4 kcal/g<br>
-<strong>② 脂肪下限：</strong>最少 0.8~1.0 g/kg（荷爾蒙健康必需；低於此會影響睪固酮、雌激素合成）× 9 kcal/g<br>
-<strong>③ 碳水：</strong>（目標熱量 − 蛋白質熱量 − 脂肪熱量）÷ 4<br>
-典型減脂巨量比例：蛋白質 30~35% ／ 脂肪 25~30% ／ 碳水 35~40%` },
-  { q:'碳水化合物是敵人嗎？',
-    a:`<strong>不是！</strong>問題在攝取時機與品質：<br>
-• 研究：極低碳 vs 等熱量高碳，每日只多消耗約 <strong>70 kcal</strong>，不值得完全戒斷<br>
-• <strong>最佳時機：</strong>運動後攝取，胰島素敏感性最高，優先補充肌糖原，脂肪儲存最少<br>
-• <strong>選低 GI 食物：</strong>燕麥、地瓜、糙米，飽腹感長、血糖波動小<br>
-• <strong>長期極低碳的風險：</strong>肌肉被分解作為葡萄糖來源，反而加速肌肉流失` },
-  { q:'什麼是 NEAT？為什麼比健身更重要？',
-    a:`<strong>NEAT</strong>（Non-Exercise Activity Thermogenesis）= 走路、站立、家事、通勤等「非正式運動」的熱量消耗：<br>
-• <strong>驚人差異：</strong>同體型兩人 NEAT 差異最高可達 <strong>2,000 kcal/天</strong><br>
-• <strong>走路最優：</strong>5~6 km/h 是脂肪氧化效率最高的速度；高強度有氧反而觸發食慾補償<br>
-• 每日 <strong>8,000~10,000 步</strong>是務實目標<br>
-• 大胃王研究：能多吃不胖的人，NEAT 遠高於常人，而非代謝率更高` },
-  { q:'減脂期間怎麼避免掉肌肉？',
-    a:`同時做到這四件事，掉肌肉風險大幅下降：<br>
-<strong>① 堅持重訓：</strong>無重訓節食，減去的重量有 25~50% 是肌肉<br>
-<strong>② 高蛋白飲食：</strong>2.0~2.2 g/kg 體重<br>
-<strong>③ 控制有氧強度：</strong>以走路為主，大量高強度有氧使皮質醇升高，加速肌肉分解<br>
-<strong>④ 睡眠 7~9 小時：</strong>研究顯示睡 5.5h vs 8.5h，少睡組<strong>少燒 55% 脂肪</strong>、<strong>多掉 60% 肌肉</strong>` },
-  { q:'增肌和減脂可以同時進行嗎？',
-    a:`<strong>可以！</strong>但有條件：<br>
-• 最適合：<strong>初學者</strong>、訓練中斷後重返、<strong>體脂率 &gt; 20%</strong> 的人<br>
-• 方法：維持接近 TDEE（微量赤字 −200 kcal）<br>
-• 必須條件：高蛋白（1.8~2.0 g/kg）＋ <strong>漸進式超負荷</strong>重訓<br>
-• 進展比單純減脂或增肌慢，但體態更均衡<br>
-• 體脂率越低（&lt; 15%），增肌減脂同時進行越困難，建議分期` },
-  { q:'為什麼中年後容易發胖？',
-    a:`<strong>元兇不是代謝率下降，而是活動量降低：</strong><br>
-• 生活型態改變 → NEAT 大幅下降<br>
-• <strong>肌少症（Sarcopenia）：</strong>不重訓每年流失約 0.5~1% 肌肉。每少 1 kg 肌肉靜息代謝少約 <strong>13 kcal/天</strong><br>
-• <strong>荷爾蒙變化：</strong>男性睪固酮下降 → 腹部囤脂 → 胰島素阻抗惡化<br>
-• <strong>解法：</strong>維持重訓習慣 ＋ 充足蛋白質（≥ 1.6 g/kg）＋ 增加每日 NEAT` },
-  { q:'什麼是彈性飲食法（IIFYM）？',
-    a:`<strong>IIFYM（If It Fits Your Macros）= 達到熱量和蛋白質目標，食物選擇保持靈活：</strong><br>
-• 告別「只能吃雞胸花椰菜」的迷思<br>
-• 減少「破功→放棄→復胖」的惡性循環<br>
-• <strong>代謝適應風險：</strong>長期極低熱量使身體自動下調 TDEE<br>
-• <strong>解法：</strong>每 4~6 週加入 1~2 天「飲食休息日」（回到 TDEE），重置瘦素、維持代謝率<br>
-• <strong>核心：</strong>熱量赤字 ＋ 蛋白質達標 是不可妥協的兩個指標，其餘有彈性` },
-  { q:'重訓和有氧，哪個對減脂更重要？',
-    a:`<strong>重訓 &gt; 有氧</strong>，原因：<br>
-• 重訓後 24~48 小時仍有額外熱量消耗（EPOC 後燃效應）<br>
-• 重訓保留甚至增加肌肉量，提高靜息代謝<br>
-• 大量有氧易觸發<strong>食慾補償</strong>（多燒多吃），高皮質醇也加速肌肉分解<br>
-<strong>最佳組合：</strong><br>
-• 減脂：重訓 3 次/週 ＋ 走路 NEAT ＋ 1~2 次低強度有氧<br>
-• 增肌：重訓 4 次/週，有氧降至最低限度` },
-  { q:'什麼是欺騙餐（Cheat Meal）？真的有效嗎？',
-    a:`<strong>欺騙餐 ≠ 暴食，而是一種計畫性攝取高熱量的手段：</strong><br>
-<strong>理論依據：</strong><br>
-• 長期節食會使 <strong>瘦素（Leptin）</strong> 下降，身體進入省能模式（代謝適應）<br>
-• 偶爾攝取高熱量能短暫「欺騙」身體，重置瘦素，維持代謝率<br>
-• 心理層面：減少壓抑感，降低「破功→放棄」的機率<br>
-<strong>科學建議（IIFYM 框架）：</strong><br>
-• 欺騙餐建議在節食 4~6 週後安排 <strong>1~2 天回到維持量（TDEE）</strong>，而非無限暴食<br>
-• 優先選擇碳水化合物（最有效提升瘦素），而非高脂食物<br>
-• 不應每週安排，否則無法形成足夠的熱量赤字<br>
-⚠️ <strong>警告：</strong>研究顯示，一次真正的「暴食」可抵消近一週的熱量赤字。欺騙餐的「計畫性」是關鍵。` },
-  { q:'我暴飲暴食了，怎麼辦？',
-    a:`<strong>先停止自我懲罰，這是最重要的一步。</strong><br>
-<strong>暴食後正確心態：</strong><br>
-• 一次暴食增加的體脂遠比你想像的少。假設多吃 2000 kcal，轉化為體脂不超過 <strong>200~250 g</strong><br>
-• 隔天體重上升主要來自：食物重量 + 水分 + 糖原，不是脂肪<br>
-• 「破功就算了」的想法才是最危險的——一次暴食的傷害遠小於「放棄一週」的傷害<br>
-<strong>接下來怎麼做：</strong><br>
-• <strong>不要禁食補償</strong>（皮質醇升高 → 更想吃高熱量食物，形成惡性循環）<br>
-• 隔天恢復正常飲食節奏，不需要額外減量<br>
-• 增加走路（NEAT）自然消耗，不要用高強度有氧「贖罪」<br>
-• 喝足水分，幫助消化，多攝取蔬菜和蛋白質幫助飽足感<br>
-• 思考觸發暴食的原因（壓力？太餓？社交環境？）並下次提前應對<br>
-<strong>長遠策略：</strong>允許自己偶爾不完美，才能長期維持健康習慣。執行率 80% 長達一年，遠勝過執行率 100% 只撐三週。` },
-];
-
-function renderQA() {
-  return `
-    <div class="qa-section">
-      <div class="section-heading" style="margin-bottom:4px">💡 科學飲食知識庫</div>
-      <div style="font-size:.75rem;color:var(--text-3);margin-bottom:14px">來源：翻滾吧傑克 × NASM 認證教練（科學實證）</div>
-      ${QA_DATA.map((item, i) => `
-        <div class="qa-item">
-          <button class="qa-question" onclick="toggleQA(${i})">
-            <span>${item.q}</span>
-            <span class="qa-chevron" id="qa-ch-${i}">›</span>
-          </button>
-          <div class="qa-answer" id="qa-ans-${i}" style="display:none">${item.a}</div>
-        </div>`).join('')}
-    </div>`;
-}
-
-function toggleQA(i) {
-  const ans = document.getElementById(`qa-ans-${i}`);
-  const ch  = document.getElementById(`qa-ch-${i}`);
-  if (!ans) return;
-  const open = ans.style.display !== 'none';
-  ans.style.display = open ? 'none' : 'block';
-  if (ch) ch.style.transform = open ? '' : 'rotate(90deg)';
 }
 
 function renderProgressBar(label, current, goal, unit, type) {
@@ -5991,14 +6312,20 @@ let _sleepChartMode = 'daily';   // 'daily' | 'weekly'（已停用）
 let _sleepRange = '2w';          // 睡眠圖區間：'2w' 近兩週 / '1m' 近一月 / 'all' 全部
 
 function renderInbody() {
+  const container = document.getElementById('inbody-content');
+  if (!container) return;
+  container.innerHTML = _healthSegBar() + `<div id="health-seg-body"></div>`;
+  _renderHealthSeg();
+}
+
+// ── 體組成分段：今日記錄 → 體重(七日) → 睡眠 → 體組成記錄（趨勢們 + 新增 + 完整記錄）──
+function _renderHealthCompSeg(container) {
   const allRecords = getData('inbody', []);
   const records    = allRecords.slice().reverse(); // newest first
-  const container  = document.getElementById('inbody-content');
   if (!container) return;
 
   if (window.innerWidth >= 1024) { _renderInbodyDesktop(allRecords, records, container); return; }
 
-  // ===== 主頁「健康」：今日記錄 → 體重(七日) → 睡眠 → 體組成記錄（攤平：趨勢們 + 新增 + 完整記錄）=====
   const showSleep = getData('showSleep', true) !== false;
   const rangeToggle = `
       <div class="trend-toggle">
@@ -9067,6 +9394,7 @@ document.addEventListener('DOMContentLoaded', () => {
   initStorage();
   applyTheme(getData('appTheme', 'sage'));
   state.currentDate = todayStr();
+  _applyQuestsVisibility();
   renderProfile();
   updateNavBar('profile');
   checkDailyWeightPrompt();
@@ -9075,6 +9403,10 @@ document.addEventListener('DOMContentLoaded', () => {
   // （內部用日期去重，同一天不會重複跳）
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') { checkDailyWeightPrompt(); checkDailySleepPrompt(); }
+  });
+  // 點下拉以外的地方 → 關閉飲食因子追蹤下拉
+  document.addEventListener('click', e => {
+    document.querySelectorAll('details.allg-dropdown[open]').forEach(d => { if (!d.contains(e.target)) d.open = false; });
   });
   // Diary swipe — touch + mouse, attached to document so scroll containers don't block it
   document.addEventListener('touchstart', e => { _diarySX = e.touches[0].clientX; _diarySY = e.touches[0].clientY; }, { passive: true });
