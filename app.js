@@ -4228,38 +4228,70 @@ function _renderHealthFactorSeg(body) {
   if (anyData) _drawAllergenFreqChart();
 }
 
-// 關聯分析：每個身體狀態 → 發作當天 + 前一天最常一起出現的飲食因子
+// 關聯分析：比較「發作當天+前一天吃到某因子的比例」與「平常吃到的比例」，
+// 只列出明顯高於平常的因子（跟平常比較，避免天天吃的東西對每個症狀都接近 100%）。
+const ASSOC_LIFT_THRESHOLD = 20;    // 發作比例 − 平常比例 至少達幾個百分點才列出
+const ASSOC_MIN_EPISODES   = 5;     // 發作至少幾次才比較
+const ASSOC_MIN_BASE_DAYS  = 14;    // 平常至少幾天才比較
 function _factorAssociationHtml(tracked, diary) {
   const log = getData('bodyStateLog', []);
-  if (!log.length) return `<div class="assoc-wrap"><div class="assoc-empty">記錄身體狀態後，這裡會分析發作當天與前一天常吃到的飲食因子，幫你找可能的觸發來源。</div></div>`;
+  if (!log.length) return `<div class="assoc-wrap"><div class="assoc-empty">記錄身體狀態後，這裡會把你發作前吃的東西跟平常比較，幫你找可能的觸發來源。</div></div>`;
+
+  const today = todayStr();
+  const fmt = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const prevDate = ds => { const d = new Date(ds + 'T00:00:00'); d.setDate(d.getDate() - 1); return fmt(d); };
+  const hasEntries = ds => Array.isArray(diary[ds]) && diary[ds].length > 0;
+  const qualifies = ds => hasEntries(ds) && hasEntries(prevDate(ds));   // 當天與前一天都要有飲食紀錄
+  const _fcache = {};
   const factorsOnDate = ds => {
+    if (_fcache[ds]) return _fcache[ds];
     const set = new Set();
     (diary[ds] || []).forEach(e => _entryAllergens(e).filter(k => tracked.includes(k)).forEach(k => set.add(k)));
-    return set;
+    return (_fcache[ds] = set);
   };
-  const prevDate = ds => { const d = new Date(ds + 'T00:00:00'); d.setDate(d.getDate() - 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
-  const symStats = {};
-  log.forEach(e => (e.states || []).forEach(st => {
-    const s = symStats[st] || (symStats[st] = { count: 0, factors: {} });
-    s.count++;
-    new Set([...factorsOnDate(e.date), ...factorsOnDate(prevDate(e.date))]).forEach(k => s.factors[k] = (s.factors[k] || 0) + 1);
-  }));
-  const blocks = Object.keys(symStats).map(st => {
-    const s = symStats[st];
-    const ranked = Object.keys(s.factors).map(k => ({ k, n: s.factors[k], pct: Math.round(s.factors[k] / s.count * 100) }))
-      .sort((a, b) => b.n - a.n).slice(0, 4);
-    if (!ranked.length) return '';
-    const items = ranked.map(r => {
-      const m = _allergenMeta(r.k);
-      return `<div class="assoc-row"><span class="assoc-factor">${m ? m.label : r.k}</span><div class="assoc-bar"><div class="assoc-bar-fill" style="width:${r.pct}%;background:${_factorColor(r.k)}"></div></div><span class="assoc-pct">${r.pct}% <span class="assoc-n">(${r.n}/${s.count})</span></span></div>`;
+  const ateInWindow = (ds, k) => factorsOnDate(ds).has(k) || factorsOnDate(prevDate(ds)).has(k);
+
+  // 句子用：動詞與因子名
+  const DRINK = new Set(['alcohol', 'caffeine']);
+  const SENTENCE_LABEL = { alcohol: '酒', caffeine: '含咖啡因的飲料', spicy: '辣的', bloating: '容易脹氣的食物', sugar: '含糖的食物' };
+  const verbOf = k => DRINK.has(k) ? '喝' : '吃';
+  const labelOf = k => SENTENCE_LABEL[k] || (_allergenMeta(k)?.label || k);
+  const freqWord = p => p === 0 ? '沒' : (p < 0.20 ? '很少' : (p < 0.50 ? '偶爾' : '常'));
+
+  // 每個狀態 → 出現過的日期（同一天多筆算一天）
+  const symDates = {};
+  log.forEach(e => { const ds = e.date; if (!ds) return; (e.states || []).forEach(st => { (symDates[st] = symDates[st] || new Set()).add(ds); }); });
+
+  const blocks = Object.keys(symDates).map(st => {
+    const card = inner => `<div class="assoc-card"><div class="assoc-sym">${st}</div>${inner}</div>`;
+    const dates = [...symDates[st]].sort();
+    // 連續同狀態算一次發作，只用第一天
+    const episodes = dates.filter((ds, i) => i === 0 || prevDate(ds) !== dates[i - 1]);
+    const symSet = new Set(dates);
+    const qEpisodes = episodes.filter(qualifies);   // 當天+前一天都有紀錄才列入
+    const N = qEpisodes.length;
+    if (N < ASSOC_MIN_EPISODES) return card(`<div class="assoc-line">${st}目前有 ${N} 次可以比較，滿 ${ASSOC_MIN_EPISODES} 次後會顯示結果。</div>`);
+    // 平常＝有紀錄、非今天、非該狀態（含連續發作的後幾天）的日子
+    const baseDays = Object.keys(diary).filter(ds => ds !== today && !symSet.has(ds) && qualifies(ds));
+    const D = baseDays.length;
+    if (D < ASSOC_MIN_BASE_DAYS) return card(`<div class="assoc-line">平常的飲食紀錄還不夠，再記錄幾天就能比較。</div>`);
+    const rows = tracked.map(k => {
+      const m = qEpisodes.filter(ds => ateInWindow(ds, k)).length;
+      const base = baseDays.filter(ds => ateInWindow(ds, k)).length;
+      return { k, m, baseProp: base / D, lift: (m / N - base / D) * 100 };
+    }).filter(r => r.lift >= ASSOC_LIFT_THRESHOLD).sort((a, b) => b.lift - a.lift);
+    if (!rows.length) return card(`<div class="assoc-line">${st}前吃的東西，跟平常差不多。</div>`);
+    const lines = rows.map(r => {
+      const v = verbOf(r.k), tail = r.m === N ? `${st} ${N} 次都有${v}到。` : `${st} ${N} 次有 ${r.m} 次${v}到。`;
+      return `<div class="assoc-line">平常${freqWord(r.baseProp)}${v}${labelOf(r.k)}，${tail}</div>`;
     }).join('');
-    return `<div class="assoc-card"><div class="assoc-sym">${st}<span class="assoc-sym-n">共 ${s.count} 次</span></div>${items}</div>`;
-  }).filter(Boolean).join('');
-  if (!blocks) return '';
+    return card(lines);
+  }).join('');
+
   return `<div class="assoc-wrap">
-    <div class="aq-chart-title">可能關聯（發作當天 + 前一天最常吃到）</div>
+    <div class="aq-chart-title">可能關聯（跟平常相比）</div>
     ${blocks}
-    <div class="assoc-note">※ 這是「關聯」不是「因果」，記錄越多越準，僅供參考。</div>
+    <div class="assoc-note">有吃到，是指當天或前一天。常一起出現，不代表就是原因。</div>
   </div>`;
 }
 
